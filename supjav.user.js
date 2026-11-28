@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.5
-// @description  Supjav GMSpider (精准嗅探版: 不点击广告按钮，依赖配置精确匹配视频CDN)
+// @version      2026.11.28.6
+// @description  Supjav GMSpider (精准点击+防跳转版: 触发真实视频加载，拦截广告弹窗)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
@@ -89,6 +89,22 @@ console.log(JSON.stringify(GM_info));
         if ($btns.length === 0) $btns = $(".video-wrap a.btn-server, .video-wrap .btn-server");
         if ($btns.length === 0) $btns = $("a.btn-server, .btn-server, .server-btn");
         return $btns;
+    }
+
+    function findTargetButton(flag, serverIdx) {
+        const list = getServerButtons().toArray();
+        if (list.length === 0) return null;
+        const name = (flag || "").toString().trim().toUpperCase();
+        if (name) {
+            for (let i = 0; i < list.length; i++) {
+                const t = (list[i].textContent || list[i].innerText || "").trim().toUpperCase();
+                if (t === name || t.indexOf(name) !== -1) {
+                    return list[i];
+                }
+            }
+        }
+        const idx = Math.min(Math.max(0, serverIdx | 0), list.length - 1);
+        return list[idx];
     }
 
     function parseItems($boxes) {
@@ -237,26 +253,47 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【核心修改】完全不点击任何按钮，纯粹依赖 GMSpider 框架根据 playUrlMatch 规则去嗅探网络请求
+        // 【终极修复】主动点击，防跳转，让底层去嗅探真实视频
         playerContent: function (flag, id, vipFlags) {
-            console.log("playerContent: 放弃点击操作，进入纯嗅探模式");
-            
-            // 拦截可能出现的弹窗广告
+            const hashRaw = (window.location.hash || "").replace(/^#/, "");
+            const idx = parseInt(hashRaw, 10);
+            const serverIdx = isNaN(idx) ? 0 : idx;
+            console.log("playerContent flag=", flag, "idx=", serverIdx);
+
+            // 1. 暴力拦截所有 window.open 弹窗广告
             try {
                 if (unsafeWindow) {
                     unsafeWindow.open = function(url) {
-                        console.log("已拦截弹窗广告:", url);
+                        console.log("已拦截弹窗:", url);
                         return null;
                     };
                 }
             } catch(e) {}
 
-            // 定期清理可能遮挡页面的广告层，保证嗅探器能正常工作
-            setTimeout(clearAds, 500);
-            setTimeout(clearAds, 1500);
-            setTimeout(clearAds, 3000);
+            // 2. 点击目标按钮以触发视频流请求
+            const target = findTargetButton(flag, serverIdx);
+            if (target) {
+                clearAds();
+                
+                // 阻止 a 标签的默认跳转（防止被带到广告页）
+                $(target).on('click', function(e) {
+                    const href = this.getAttribute('href') || '';
+                    if (href && !href.startsWith('javascript') && !href.startsWith('#')) {
+                        e.preventDefault(); // 拦截外链跳转
+                    }
+                });
 
-            // 直接返回 match 类型，让框架根据你配置文件中精确的 playUrlMatch 规则去捕获视频流
+                // 原生点击，触发网页自身的播放器加载逻辑
+                try {
+                    target.click();
+                } catch(e) {}
+            }
+
+            // 3. 定时清理遮挡物
+            setTimeout(clearAds, 1000);
+            setTimeout(clearAds, 2500);
+
+            // 4. 直接返回 match，由于配置中 playUrlMatch 已经极度精准，底层只会抓取真实的视频流
             return { type: "match" };
         },
 
