@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.4
-// @description  Supjav GMSpider (DOM提取版: 点击线路后从播放器元素直接提取真实m3u8/mp4直链)
+// @version      2026.11.28.5
+// @description  Supjav GMSpider (精准嗅探版: 不点击广告按钮，依赖配置精确匹配视频CDN)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
@@ -81,24 +81,6 @@ console.log(JSON.stringify(GM_info));
                     $(this).remove();
                 }
             });
-            $("div").each(function() {
-                const $this = $(this);
-                if ($this.is('body, html, #app, .video-wrap')) return;
-                const zIndex = parseInt($this.css('z-index')) || 0;
-                const position = $this.css('position');
-                if (zIndex > 99 && (position === 'fixed' || position === 'absolute')) {
-                    const width = $this.width() || 0;
-                    const height = $this.height() || 0;
-                    const bg = $this.css('background-color');
-                    const id = ($this.attr('id') || '').toLowerCase();
-                    const cls = ($this.attr('class') || '').toLowerCase();
-                    if (width > window.innerWidth * 0.6 && height > window.innerHeight * 0.6) {
-                        if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent' || id.includes('ad') || cls.includes('ad') || cls.includes('popup')) {
-                            $this.remove();
-                        }
-                    }
-                }
-            });
         } catch (e) {}
     }
 
@@ -107,22 +89,6 @@ console.log(JSON.stringify(GM_info));
         if ($btns.length === 0) $btns = $(".video-wrap a.btn-server, .video-wrap .btn-server");
         if ($btns.length === 0) $btns = $("a.btn-server, .btn-server, .server-btn");
         return $btns;
-    }
-
-    function findTargetButton(flag, serverIdx) {
-        const list = getServerButtons().toArray();
-        if (list.length === 0) return null;
-        const name = (flag || "").toString().trim().toUpperCase();
-        if (name) {
-            for (let i = 0; i < list.length; i++) {
-                const t = (list[i].textContent || list[i].innerText || "").trim().toUpperCase();
-                if (t === name || t.indexOf(name) !== -1) {
-                    return list[i];
-                }
-            }
-        }
-        const idx = Math.min(Math.max(0, serverIdx | 0), list.length - 1);
-        return list[idx];
     }
 
     function parseItems($boxes) {
@@ -271,14 +237,11 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【核心修复】点击线路后，直接从播放器 DOM 元素提取真实视频直链
+        // 【核心修改】完全不点击任何按钮，纯粹依赖 GMSpider 框架根据 playUrlMatch 规则去嗅探网络请求
         playerContent: function (flag, id, vipFlags) {
-            const hashRaw = (window.location.hash || "").replace(/^#/, "");
-            const idx = parseInt(hashRaw, 10);
-            const serverIdx = isNaN(idx) ? 0 : idx;
-            console.log("playerContent flag=", flag, "idx=", serverIdx);
-
-            // 拦截弹窗广告
+            console.log("playerContent: 放弃点击操作，进入纯嗅探模式");
+            
+            // 拦截可能出现的弹窗广告
             try {
                 if (unsafeWindow) {
                     unsafeWindow.open = function(url) {
@@ -288,71 +251,13 @@ console.log(JSON.stringify(GM_info));
                 }
             } catch(e) {}
 
-            return new Promise((resolve) => {
-                let attempts = 0;
-                const maxAttempts = 20; // 最多轮询20次，每次500ms，共10秒
+            // 定期清理可能遮挡页面的广告层，保证嗅探器能正常工作
+            setTimeout(clearAds, 500);
+            setTimeout(clearAds, 1500);
+            setTimeout(clearAds, 3000);
 
-                const pollForVideoSrc = () => {
-                    attempts++;
-                    clearAds();
-
-                    // 策略1：查找 video 标签的 src 属性
-                    const $video = $("video").first();
-                    if ($video.length > 0) {
-                        const src = $video.attr('src') || $video.find('source').first().attr('src');
-                        if (src && (src.includes('.m3u8') || src.includes('.mp4'))) {
-                            console.log("从 video 标签提取到直链:", src);
-                            resolve({ parse: 0, url: src, header: {} });
-                            return;
-                        }
-                    }
-
-                    // 策略2：查找包含 m3u8/mp4 的 iframe (有些播放器在 iframe 里)
-                    let iframeSrc = null;
-                    $("iframe").each(function() {
-                        const src = $(this).attr('src') || '';
-                        if (src.includes('.m3u8') || src.includes('.mp4')) {
-                            iframeSrc = src;
-                            return false; // break
-                        }
-                    });
-                    if (iframeSrc) {
-                        console.log("从 iframe 提取到直链:", iframeSrc);
-                        resolve({ parse: 0, url: iframeSrc, header: {} });
-                        return;
-                    }
-
-                    // 策略3：在页面的 script 标签或全局变量中搜索直链（应对动态加载）
-                    const pageHtml = document.documentElement.innerHTML;
-                    const m3u8Match = pageHtml.match(/https?:\/\/[^\s"'<>]+?\.m3u8[^\s"'<>]*/);
-                    if (m3u8Match && m3u8Match[0]) {
-                        console.log("从页面源码中提取到 m3u8 直链:", m3u8Match[0]);
-                        resolve({ parse: 0, url: m3u8Match[0], header: {} });
-                        return;
-                    }
-
-                    // 如果没找到，且还没超过最大尝试次数，继续轮询
-                    if (attempts < maxAttempts) {
-                        setTimeout(pollForVideoSrc, 500);
-                    } else {
-                        // 超时仍未找到，回退到 match 嗅探模式
-                        console.log("DOM提取超时，回退到 match 嗅探模式");
-                        resolve({ type: "match" });
-                    }
-                };
-
-                // 先点击目标线路按钮，触发视频加载
-                const target = findTargetButton(flag, serverIdx);
-                if (target) {
-                    console.log("点击线路按钮:", $(target).text());
-                    $(target).trigger('click');
-                } else {
-                    console.log("未找到线路按钮，直接开始轮询DOM...");
-                }
-
-                // 开始轮询
-                setTimeout(pollForVideoSrc, 800);
-            });
+            // 直接返回 match 类型，让框架根据你配置文件中精确的 playUrlMatch 规则去捕获视频流
+            return { type: "match" };
         },
 
         searchContent: function () {
@@ -385,7 +290,6 @@ console.log(JSON.stringify(GM_info));
                 if (GMSpiderArgs.fName !== "playerContent" && typeof GmSpiderInject.HideWebview === 'function') {
                     GmSpiderInject.HideWebview();
                 }
-                // 处理 Promise 类型的返回结果（playerContent）
                 if (result && typeof result.then === 'function') {
                     result.then(res => {
                         GmSpiderInject.SetSpiderResult(JSON.stringify(res));
