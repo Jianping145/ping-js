@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.1
-// @description  Supjav GMSpider (稳妥版: 保CF + 只强化EVS/VAS站内点击，去掉外链跳转)
+// @version      2026.11.28.2
+// @description  Supjav GMSpider (稳妥版: 保CF + 屏蔽弹窗广告 + 修复遮罩层劫持)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
@@ -69,16 +69,40 @@ console.log(JSON.stringify(GM_info));
         return (hasCF || isCFTitle || (isEmptyBody && !hasContent)) && !hasContent;
     }
 
+    // 【修复】增强广告清理，特别是清理覆盖在播放器上的透明遮罩层
     function clearAds() {
         try {
-            $(".movv-ad, .play-ad, #lcb, .adsbox, .ad-overlay, .live-box, [id*='live'], [class*='lovenube']").remove();
-            // 移除明显广告 iframe（保留播放器相关）
+            $(".movv-ad, .play-ad, #lcb, .adsbox, .ad-overlay, .live-box, [id*='live'], [class*='lovenube'], .popup-ad, .pop-under, .banner-ad").remove();
+            
             $("iframe").each(function () {
                 const src = (this.src || "").toLowerCase();
                 if (!src) return;
                 if (src.indexOf("ad") !== -1 || src.indexOf("popup") !== -1 ||
-                    src.indexOf("prebid") !== -1 || src.indexOf("doubleclick") !== -1) {
+                    src.indexOf("prebid") !== -1 || src.indexOf("doubleclick") !== -1 ||
+                    src.indexOf("exoclick") !== -1 || src.indexOf("lovenube") !== -1) {
                     $(this).remove();
+                }
+            });
+
+            // 清理那些面积很大、层级很高且透明的遮罩层（专门用来拦截点击弹广告的）
+            $("div").each(function() {
+                const $this = $(this);
+                if ($this.is('body, html, #app, .video-wrap')) return;
+                const zIndex = parseInt($this.css('z-index')) || 0;
+                const position = $this.css('position');
+                if (zIndex > 99 && (position === 'fixed' || position === 'absolute')) {
+                    const width = $this.width() || 0;
+                    const height = $this.height() || 0;
+                    const bg = $this.css('background-color');
+                    const id = ($this.attr('id') || '').toLowerCase();
+                    const cls = ($this.attr('class') || '').toLowerCase();
+                    
+                    if (width > window.innerWidth * 0.6 && height > window.innerHeight * 0.6) {
+                        if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent' || id.includes('ad') || cls.includes('ad') || cls.includes('popup')) {
+                            console.log("清理拦截遮罩层:", this);
+                            $this.remove();
+                        }
+                    }
                 }
             });
         } catch (e) {}
@@ -91,6 +115,7 @@ console.log(JSON.stringify(GM_info));
         return $btns;
     }
 
+    // 【修复】精简点击逻辑，移除模拟的 mouse 事件，防止触发广告监听
     function clickServerButton(btn) {
         if (!btn) return false;
         try {
@@ -98,11 +123,21 @@ console.log(JSON.stringify(GM_info));
             if (typeof btn.scrollIntoView === "function") {
                 try { btn.scrollIntoView({block: "center", inline: "nearest"}); } catch (e) {}
             }
-            if (typeof btn.click === "function") btn.click();
-            const opts = {bubbles: true, cancelable: true, view: window};
-            btn.dispatchEvent(new MouseEvent("mousedown", opts));
-            btn.dispatchEvent(new MouseEvent("mouseup", opts));
-            btn.dispatchEvent(new MouseEvent("click", opts));
+            
+            if (btn.tagName.toLowerCase() === 'a') {
+                btn.setAttribute('target', '_self'); // 强制本窗口打开，避免新窗口广告
+            }
+
+            // 阻止冒泡，防止触碰到父元素上的广告点击事件
+            $(btn).off('click').on('click', function(e) {
+                e.stopPropagation();
+            });
+
+            if (typeof btn.click === "function") {
+                btn.click();
+            } else {
+                $(btn).trigger('click');
+            }
             return true;
         } catch (e) {
             console.warn("clickServerButton:", e);
@@ -273,31 +308,49 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 稳妥：只站内点击，不跳外链；连点减少预览
+        // 【核心修复】防劫持播放逻辑
         playerContent: function (flag, id, vipFlags) {
             const hashRaw = (window.location.hash || "").replace(/^#/, "");
             const idx = parseInt(hashRaw, 10);
             const serverIdx = isNaN(idx) ? 0 : idx;
             console.log("playerContent flag=", flag, "idx=", serverIdx);
 
-            function doPlay(left) {
+            // 拦截当前页面的弹窗广告
+            try {
+                if (unsafeWindow) {
+                    unsafeWindow.open = function(url) {
+                        console.log("已拦截弹窗广告:", url);
+                        return null; // 直接阻断所有 window.open 弹窗
+                    };
+                }
+            } catch(e) {}
+
+            function doPlay(attempts) {
                 clearAds();
                 const target = findTargetButton(flag, serverIdx);
                 if (!target) {
-                    if (left > 0) setTimeout(function () { doPlay(left - 1); }, 400);
+                    if (attempts > 0) setTimeout(function () { doPlay(attempts - 1); }, 500);
                     return;
                 }
+
+                console.log("点击播放按钮:", $(target).text());
                 clickServerButton(target);
+                
+                // 2秒后检查是否成功加载了播放器，避免盲目连点
                 setTimeout(function () {
-                    clearAds();
-                    clickServerButton(target);
-                }, 800);
-                setTimeout(function () {
-                    clearAds();
-                    clickServerButton(target);
-                }, 1800);
+                    clearAds(); 
+                    const hasPlayer = $("iframe").filter(function() {
+                        const src = ($(this).attr('src') || '').toLowerCase();
+                        return src.includes('player') || src.includes('embed') || src.includes('m3u8') || src.includes('video') || src.includes('evs') || src.includes('vas');
+                    }).length > 0 || $("video").length > 0;
+
+                    if (!hasPlayer && attempts > 0) {
+                        console.log("未检测到播放器，尝试补点一次...");
+                        clickServerButton(target);
+                    }
+                }, 2000);
             }
-            doPlay(20);
+            doPlay(15); // 最多重试 15 次
             return {type: "match"};
         },
 
@@ -315,7 +368,7 @@ console.log(JSON.stringify(GM_info));
     function executeSpider() {
         if (spiderExecuted) return;
         
-        // 【核心修复】如果当前仍在 CF 验证页面，绝对不执行抓取逻辑，防止干扰验证
+        // 如果当前仍在 CF 验证页面，绝对不执行抓取逻辑
         if (detectCloudflare()) {
             console.log("检测到 Cloudflare 验证页，脚本进入静默等待...");
             return;
@@ -346,13 +399,12 @@ console.log(JSON.stringify(GM_info));
         if (typeof GmSpiderInject !== 'undefined') GmSpiderInject.ShowWebview();
         
         let pollCount = 0;
-        const maxPoll = 120; // 最长等待 120 秒 (2分钟)
+        const maxPoll = 120;
         
         checkInterval = setInterval(function () {
             pollCount++;
             const hasContent = $(".post, .video-item, .card-video, .thumbnail").length > 0;
             
-            // 如果有内容了，且检测不到 CF，说明验证通过了
             if (hasContent && !detectCloudflare()) {
                 clearInterval(checkInterval);
                 checkInterval = null;
@@ -366,9 +418,7 @@ console.log(JSON.stringify(GM_info));
         }, 1000);
     }
 
-    // 【核心修复】统一入口，移除所有冗余触发，只保留这一处
     $(document).ready(function () {
-        // 延迟 3 秒，给页面和 CF 验证脚本足够的初始化时间
         setTimeout(function () {
             if (detectCloudflare()) {
                 console.log("启动时检测到 Cloudflare，开启轮询等待...");
