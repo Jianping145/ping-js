@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.06.1
-// @description  Supjav GMSpider (稳妥加强版: 保CF + 强化验证等待 + 只站内点击，去掉外链跳转)
-// @author       Luomo (refactored by Minis, fixed by Kimi, optimized 2026.11.06)
+// @version      2026.11.28.1
+// @description  Supjav GMSpider (稳妥版: 保CF + 只强化EVS/VAS站内点击，去掉外链跳转)
+// @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
 // @grant        GM_cookie
@@ -23,8 +23,6 @@ console.log(JSON.stringify(GM_info));
     Object.freeze(GMSpiderArgs);
 
     let cf_clearance = null;
-    let spiderExecuted = false;
-    let checkInterval = null;
 
     function initCfClearance() {
         if (cf_clearance) return;
@@ -33,21 +31,14 @@ console.log(JSON.stringify(GM_info));
                 if (!error && cookies?.length > 0) {
                     cf_clearance = cookies[0].value;
                     localStorage.setItem("cf_clearance", cf_clearance);
-                    console.log("cf_clearance loaded from cookie");
                 } else {
                     const cached = localStorage.getItem("cf_clearance");
-                    if (cached) {
-                        cf_clearance = cached;
-                        console.log("cf_clearance loaded from localStorage");
-                    }
+                    if (cached) cf_clearance = cached;
                 }
             });
         } catch (e) {
             const cached = localStorage.getItem("cf_clearance");
-            if (cached) {
-                cf_clearance = cached;
-                console.log("cf_clearance loaded from localStorage (fallback)");
-            }
+            if (cached) cf_clearance = cached;
         }
     }
 
@@ -65,27 +56,23 @@ console.log(JSON.stringify(GM_info));
         const cfSelectors = [
             ".loading-verifying", "#challenge-form", ".cf-browser-verification",
             "#cf-please-wait", ".cf-challenge-running", "[data-translate='checking_browser']",
-            ".cf-wrapper", "#challenge-error-title", ".cf-challenge-body", "#cf-challenge-running",
-            "#challenge-stage", ".cf-im-under-attack", "#cf-content", ".main-wrapper"
+            ".cf-wrapper", "#challenge-error-title", ".cf-challenge-body", "#cf-challenge-running"
         ];
         const hasCF = cfSelectors.some(s => $(s).length > 0);
-        const title = (document.title || "").toLowerCase();
+        const title = document.title.toLowerCase();
         const isCFTitle = title.includes("cloudflare") || title.includes("checking") ||
             title.includes("verify") || title.includes("attention required") ||
-            title.includes("please wait") || title.includes("just a moment") ||
-            title.includes("security") || title.includes("验证");
-        const bodyText = (document.body?.innerText || "").trim();
-        const isEmptyBody = bodyText.length < 300;
-        const hasContent = $(".post, .video-item, .card-video, .thumbnail, .video-wrap, .cd-server").length > 0;
-        // 额外判断中文验证文案
-        const hasCNVerify = bodyText.includes("正在进行安全验证") || bodyText.includes("安全服务") ||
-            bodyText.includes("防护恶意自动程序") || bodyText.includes("验证您不是自动程序");
-        return (hasCF || isCFTitle || hasCNVerify || (isEmptyBody && !hasContent)) && !hasContent;
+            title.includes("please wait") || title.includes("just a moment");
+        const bodyText = document.body?.innerText?.trim() || "";
+        const isEmptyBody = bodyText.length < 200;
+        const hasContent = $(".post, .video-item, .card-video, .thumbnail").length > 0;
+        return (hasCF || isCFTitle || (isEmptyBody && !hasContent)) && !hasContent;
     }
 
     function clearAds() {
         try {
             $(".movv-ad, .play-ad, #lcb, .adsbox, .ad-overlay, .live-box, [id*='live'], [class*='lovenube']").remove();
+            // 移除明显广告 iframe（保留播放器相关）
             $("iframe").each(function () {
                 const src = (this.src || "").toLowerCase();
                 if (!src) return;
@@ -95,44 +82,6 @@ console.log(JSON.stringify(GM_info));
                 }
             });
         } catch (e) {}
-    }
-
-    function tryClickChallenge() {
-        try {
-            // 常见 Cloudflare 验证按钮 / 复选框
-            const selectors = [
-                "#challenge-stage button",
-                "#challenge-form button",
-                ".cf-button",
-                "input[type='button']",
-                "input[type='submit']",
-                ".btn",
-                "#challenge-stage input[type='checkbox']",
-                ".ctp-checkbox-label",
-                "label.cb-lb",
-                "#cf-please-wait",
-                ".main-content button"
-            ];
-            for (const sel of selectors) {
-                const el = document.querySelector(sel);
-                if (el && el.offsetParent !== null) {
-                    try {
-                        el.scrollIntoView({block: "center"});
-                        el.click();
-                        console.log("尝试点击验证元素:", sel);
-                    } catch (e) {}
-                }
-            }
-            // 模拟点击页面中心（部分挑战需要）
-            try {
-                const centerX = window.innerWidth / 2;
-                const centerY = window.innerHeight / 2;
-                const evtOpts = {bubbles: true, cancelable: true, view: window, clientX: centerX, clientY: centerY};
-                document.elementFromPoint(centerX, centerY)?.dispatchEvent(new MouseEvent("click", evtOpts));
-            } catch (e) {}
-        } catch (e) {
-            console.warn("tryClickChallenge error:", e);
-        }
     }
 
     function getServerButtons() {
@@ -360,98 +309,74 @@ console.log(JSON.stringify(GM_info));
         }
     };
 
+    let spiderExecuted = false;
+    let checkInterval = null;
+
     function executeSpider() {
         if (spiderExecuted) return;
+        
+        // 【核心修复】如果当前仍在 CF 验证页面，绝对不执行抓取逻辑，防止干扰验证
+        if (detectCloudflare()) {
+            console.log("检测到 Cloudflare 验证页，脚本进入静默等待...");
+            return;
+        }
+
         spiderExecuted = true;
         if (checkInterval) {
             clearInterval(checkInterval);
             checkInterval = null;
         }
         console.log("执行 Spider:", GMSpiderArgs.fName);
-        const result = GmSpider[GMSpiderArgs.fName](...GMSpiderArgs.fArgs);
-        console.log("Spider 结果:", result);
+        try {
+            const result = GmSpider[GMSpiderArgs.fName](...GMSpiderArgs.fArgs);
+            console.log("Spider 结果:", result);
 
-        if (typeof GmSpiderInject !== 'undefined') {
-            if (GMSpiderArgs.fName !== "playerContent" && typeof GmSpiderInject.HideWebview === 'function') {
-                GmSpiderInject.HideWebview();
+            if (typeof GmSpiderInject !== 'undefined') {
+                if (GMSpiderArgs.fName !== "playerContent" && typeof GmSpiderInject.HideWebview === 'function') {
+                    GmSpiderInject.HideWebview();
+                }
+                GmSpiderInject.SetSpiderResult(JSON.stringify(result));
             }
-            GmSpiderInject.SetSpiderResult(JSON.stringify(result));
+        } catch (e) {
+            console.error("Spider 执行出错:", e);
         }
     }
 
     function startCloudflareWatch() {
-        if (typeof GmSpiderInject !== 'undefined') {
-            try { GmSpiderInject.ShowWebview(); } catch (e) {}
-        }
-        console.log("开始 Cloudflare 等待监控...");
-
-        let tryCount = 0;
-        const maxTry = 90; // 最多等待 90 秒
-
-        // 立即尝试一次
-        tryClickChallenge();
-        initCfClearance();
-
+        if (typeof GmSpiderInject !== 'undefined') GmSpiderInject.ShowWebview();
+        
+        let pollCount = 0;
+        const maxPoll = 120; // 最长等待 120 秒 (2分钟)
+        
         checkInterval = setInterval(function () {
-            tryCount++;
-            clearAds();
-            tryClickChallenge();
-
-            const hasContent = $(".post, .video-item, .card-video, .thumbnail, .video-wrap, .cd-server").length > 0;
-            const stillCF = detectCloudflare();
-
-            // 重新尝试获取 cookie
-            if (tryCount % 5 === 0) {
-                initCfClearance();
-            }
-
-            if (hasContent && !stillCF) {
-                console.log("CF验证通过，内容已出现，开始执行Spider (第" + tryCount + "秒)");
-                // 再等一点点让页面稳定
-                setTimeout(function () {
-                    executeSpider();
-                }, 800);
-                return;
-            }
-
-            if (tryCount >= maxTry) {
-                console.log("CF等待超时(" + maxTry + "秒)，强制执行Spider");
-                if (checkInterval) {
-                    clearInterval(checkInterval);
-                    checkInterval = null;
-                }
-                executeSpider();
+            pollCount++;
+            const hasContent = $(".post, .video-item, .card-video, .thumbnail").length > 0;
+            
+            // 如果有内容了，且检测不到 CF，说明验证通过了
+            if (hasContent && !detectCloudflare()) {
+                clearInterval(checkInterval);
+                checkInterval = null;
+                console.log("Cloudflare 验证通过，准备执行 Spider...");
+                executeSpider(); 
+            } else if (pollCount >= maxPoll) {
+                clearInterval(checkInterval);
+                checkInterval = null;
+                console.log("Cloudflare 验证等待超时，请手动点击验证或刷新页面。");
             }
         }, 1000);
     }
 
-    // 启动逻辑
+    // 【核心修复】统一入口，移除所有冗余触发，只保留这一处
     $(document).ready(function () {
+        // 延迟 3 秒，给页面和 CF 验证脚本足够的初始化时间
         setTimeout(function () {
             if (detectCloudflare()) {
-                startCloudflareWatch();
-            }
-        }, 600);
-    });
-
-    $(unsafeWindow).on("load", function () {
-        setTimeout(function () {
-            if (detectCloudflare()) {
+                console.log("启动时检测到 Cloudflare，开启轮询等待...");
                 startCloudflareWatch();
             } else {
                 executeSpider();
             }
-        }, 1800);
+        }, 3000);
     });
 
-    // 最终兜底
-    setTimeout(function () {
-        if (!spiderExecuted) {
-            if (detectCloudflare()) {
-                startCloudflareWatch();
-            } else {
-                executeSpider();
-            }
-        }
-    }, 10000);
 })();
