@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.6
-// @description  Supjav GMSpider (精准点击+防跳转版: 触发真实视频加载，拦截广告弹窗)
+// @version      2026.11.28.7
+// @description  Supjav GMSpider (极简触发版: 只点击，不拦截，全靠精准配置抓取)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
@@ -253,47 +253,27 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【终极修复】主动点击，防跳转，让底层去嗅探真实视频
+        // 【终极修复】放开一切拦截，只清理广告，让网页自己正常工作
         playerContent: function (flag, id, vipFlags) {
             const hashRaw = (window.location.hash || "").replace(/^#/, "");
             const idx = parseInt(hashRaw, 10);
             const serverIdx = isNaN(idx) ? 0 : idx;
-            console.log("playerContent flag=", flag, "idx=", serverIdx);
+            
+            // 延迟清理两次可能遮挡在屏幕上的广告层
+            setTimeout(clearAds, 500);
+            setTimeout(clearAds, 1500);
 
-            // 1. 暴力拦截所有 window.open 弹窗广告
-            try {
-                if (unsafeWindow) {
-                    unsafeWindow.open = function(url) {
-                        console.log("已拦截弹窗:", url);
-                        return null;
-                    };
-                }
-            } catch(e) {}
-
-            // 2. 点击目标按钮以触发视频流请求
             const target = findTargetButton(flag, serverIdx);
             if (target) {
-                clearAds();
-                
-                // 阻止 a 标签的默认跳转（防止被带到广告页）
-                $(target).on('click', function(e) {
-                    const href = this.getAttribute('href') || '';
-                    if (href && !href.startsWith('javascript') && !href.startsWith('#')) {
-                        e.preventDefault(); // 拦截外链跳转
-                    }
-                });
-
-                // 原生点击，触发网页自身的播放器加载逻辑
-                try {
-                    target.click();
-                } catch(e) {}
+                // 如果是 a 标签，强制让它在当前 WebView 里面加载（防止被拦截导致什么都没发生）
+                if (target.tagName.toLowerCase() === 'a') {
+                    target.setAttribute('target', '_self');
+                }
+                // 纯粹地点击，不阻止任何默认行为，让网页自己去加载真实的播放器
+                target.click();
             }
 
-            // 3. 定时清理遮挡物
-            setTimeout(clearAds, 1000);
-            setTimeout(clearAds, 2500);
-
-            // 4. 直接返回 match，由于配置中 playUrlMatch 已经极度精准，底层只会抓取真实的视频流
+            // 返回 match，由底层框架根据你配置里极度严格的 playUrlMatch 去抓取真实视频
             return { type: "match" };
         },
 
