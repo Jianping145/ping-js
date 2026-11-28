@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.7
-// @description  Supjav GMSpider (极简触发版: 只点击，不拦截，全靠精准配置抓取)
+// @version      2026.11.28.8
+// @description  Supjav GMSpider (主动解析线路版: data-link 反转请求真实地址)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
 // @grant        GM_cookie
+// @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // ==/UserScript==
 console.log(JSON.stringify(GM_info));
@@ -88,6 +89,11 @@ console.log(JSON.stringify(GM_info));
         let $btns = $(".video-wrap .cd-server:first a.btn-server, .video-wrap .cd-server:first .btn-server");
         if ($btns.length === 0) $btns = $(".video-wrap a.btn-server, .video-wrap .btn-server");
         if ($btns.length === 0) $btns = $("a.btn-server, .btn-server, .server-btn");
+        // 排除下载按钮
+        $btns = $btns.filter(function () {
+            const t = ($(this).text() || "").trim().toUpperCase();
+            return t && !t.includes("RG") && !t.includes("K2S") && !t.includes("DOWNLOAD");
+        });
         return $btns;
     }
 
@@ -105,6 +111,74 @@ console.log(JSON.stringify(GM_info));
         }
         const idx = Math.min(Math.max(0, serverIdx | 0), list.length - 1);
         return list[idx];
+    }
+
+    // 反转 data-link 并请求真实播放地址
+    function resolvePlayUrl(dataLink) {
+        return new Promise((resolve) => {
+            if (!dataLink) {
+                resolve(null);
+                return;
+            }
+            const reversed = dataLink.split("").reverse().join("");
+            const api = "https://lk1.supremejav.com/supjav.php?c=" + reversed;
+
+            if (typeof GM_xmlhttpRequest === "function") {
+                GM_xmlhttpRequest({
+                    method: "GET",
+                    url: api,
+                    headers: {
+                        "Referer": location.origin + "/",
+                        "User-Agent": navigator.userAgent
+                    },
+                    onload: function (res) {
+                        try {
+                            let loc = res.finalUrl || "";
+                            if (res.responseHeaders) {
+                                const m = res.responseHeaders.match(/location:\s*(.+)/i);
+                                if (m) loc = m[1].trim();
+                            }
+                            const body = res.responseText || "";
+                            // 优先匹配 m3u8
+                            let m = body.match(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/i);
+                            if (m) {
+                                resolve(m[1]);
+                                return;
+                            }
+                            // 匹配常见播放器域名
+                            m = body.match(/(https?:\/\/(?:emturbovid|turbovidhls|turboviplay|streamtape|voe|fc2stream|supremejav)[^\s"'<>]+)/i);
+                            if (m) {
+                                resolve(m[1]);
+                                return;
+                            }
+                            // 如果有 Location 且不是 php 本身
+                            if (loc && !loc.includes("supjav.php")) {
+                                resolve(loc);
+                                return;
+                            }
+                            resolve(null);
+                        } catch (e) {
+                            resolve(null);
+                        }
+                    },
+                    onerror: function () {
+                        resolve(null);
+                    }
+                });
+            } else {
+                // 无 GM_xmlhttpRequest 时退回 fetch
+                fetch(api, {
+                    method: "GET",
+                    headers: { "Referer": location.origin + "/" },
+                    redirect: "follow"
+                }).then(r => r.text()).then(body => {
+                    let m = body.match(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/i);
+                    if (m) return m[1];
+                    m = body.match(/(https?:\/\/(?:emturbovid|turbovidhls|turboviplay|streamtape|voe|fc2stream|supremejav)[^\s"'<>]+)/i);
+                    return m ? m[1] : null;
+                }).then(resolve).catch(() => resolve(null));
+            }
+        });
     }
 
     function parseItems($boxes) {
@@ -253,28 +327,57 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【终极修复】放开一切拦截，只清理广告，让网页自己正常工作
+        // 【核心修复】主动解析真实播放地址，失败再回退到点击 + match
         playerContent: function (flag, id, vipFlags) {
-            const hashRaw = (window.location.hash || "").replace(/^#/, "");
-            const idx = parseInt(hashRaw, 10);
-            const serverIdx = isNaN(idx) ? 0 : idx;
-            
-            // 延迟清理两次可能遮挡在屏幕上的广告层
-            setTimeout(clearAds, 500);
-            setTimeout(clearAds, 1500);
+            return new Promise(async (resolve) => {
+                const hashRaw = (window.location.hash || "").replace(/^#/, "");
+                const idx = parseInt(hashRaw, 10);
+                const serverIdx = isNaN(idx) ? 0 : idx;
 
-            const target = findTargetButton(flag, serverIdx);
-            if (target) {
-                // 如果是 a 标签，强制让它在当前 WebView 里面加载（防止被拦截导致什么都没发生）
-                if (target.tagName.toLowerCase() === 'a') {
-                    target.setAttribute('target', '_self');
+                setTimeout(clearAds, 300);
+                setTimeout(clearAds, 1200);
+
+                const target = findTargetButton(flag, serverIdx);
+                if (!target) {
+                    console.warn("未找到服务器按钮，回退 match");
+                    resolve({ type: "match" });
+                    return;
                 }
-                // 纯粹地点击，不阻止任何默认行为，让网页自己去加载真实的播放器
-                target.click();
-            }
 
-            // 返回 match，由底层框架根据你配置里极度严格的 playUrlMatch 去抓取真实视频
-            return { type: "match" };
+                // 1. 优先用 data-link 主动解析
+                const dataLink = target.getAttribute("data-link") || target.dataset.link || "";
+                if (dataLink) {
+                    console.log("尝试解析 data-link:", dataLink.slice(0, 20) + "...");
+                    const realUrl = await resolvePlayUrl(dataLink);
+                    if (realUrl) {
+                        console.log("解析到真实地址:", realUrl);
+                        resolve({
+                            type: "url",
+                            url: realUrl,
+                            header: {
+                                "User-Agent": navigator.userAgent,
+                                "Referer": location.origin + "/"
+                            }
+                        });
+                        return;
+                    }
+                }
+
+                // 2. 解析失败则点击按钮，再走 match
+                console.log("主动解析失败，回退到点击 + match");
+                if (target.tagName.toLowerCase() === "a") {
+                    target.setAttribute("target", "_self");
+                }
+                try {
+                    target.click();
+                } catch (e) {
+                    console.error("点击失败:", e);
+                }
+
+                setTimeout(() => {
+                    resolve({ type: "match" });
+                }, 800);
+            });
         },
 
         searchContent: function () {
