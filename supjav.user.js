@@ -1,13 +1,23 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.9
-// @description  Supjav GMSpider (对齐参考HTML: data-link反转→supremejav网关→match嗅探)
+// @version      2026.11.28.10
+// @description  Supjav GMSpider (分线路增强: VAS/ST/VOE/EVS 差异化处理)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @match        https://*.supjav.com/*
 // @match        https://lk1.supremejav.com/*
 // @match        https://*.supremejav.com/*
+// @match        https://streamtape.com/*
+// @match        https://*.streamtape.com/*
+// @match        https://*.tapecontent.net/*
+// @match        https://voe.sx/*
+// @match        https://*.voe.sx/*
+// @match        https://*.voeunblock.com/*
+// @match        https://*.voeunbl0ck.com/*
+// @match        https://*.turbovidhls.com/*
+// @match        https://*.turboviplay.com/*
+// @match        https://*.emturbovid.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
 // @grant        GM_cookie
 // @grant        GM_xmlhttpRequest
@@ -75,13 +85,22 @@ console.log(JSON.stringify(GM_info));
 
     function clearAds() {
         try {
-            $(".movv-ad, .play-ad, #lcb, .adsbox, .ad-overlay, .live-box, [id*='live'], [class*='lovenube'], .popup-ad, .pop-under, .banner-ad").remove();
+            $(".movv-ad, .play-ad, #lcb, .adsbox, .ad-overlay, .live-box, [id*='live'], [class*='lovenube'], .popup-ad, .pop-under, .banner-ad, .play-overlay").remove();
+            // 透明全屏遮罩（EVS 常见）
+            $("div, section, aside").each(function () {
+                const s = this.getAttribute("style") || "";
+                if (/position\s*:\s*fixed/i.test(s) && /z-index\s*:\s*\d{4,}/i.test(s)) {
+                    const op = parseFloat((s.match(/opacity\s*:\s*([\d.]+)/i) || [])[1] || "1");
+                    if (op < 0.15) this.remove();
+                }
+            });
             $("iframe").each(function () {
                 const src = (this.src || "").toLowerCase();
                 if (!src) return;
                 if (src.indexOf("ad") !== -1 || src.indexOf("popup") !== -1 ||
                     src.indexOf("prebid") !== -1 || src.indexOf("doubleclick") !== -1 ||
-                    src.indexOf("exoclick") !== -1 || src.indexOf("lovenube") !== -1) {
+                    src.indexOf("exoclick") !== -1 || src.indexOf("lovenube") !== -1 ||
+                    src.indexOf("tsyndicate") !== -1 || src.indexOf("magsrv") !== -1) {
                     $(this).remove();
                 }
             });
@@ -106,21 +125,24 @@ console.log(JSON.stringify(GM_info));
         if (name) {
             for (let i = 0; i < list.length; i++) {
                 const t = (list[i].textContent || list[i].innerText || "").trim().toUpperCase();
-                if (t === name || t.indexOf(name) !== -1) {
-                    return list[i];
-                }
+                if (t === name || t.indexOf(name) !== -1) return list[i];
             }
         }
         const idx = Math.min(Math.max(0, serverIdx | 0), list.length - 1);
         return list[idx];
     }
 
-    /**
-     * 对齐参考 HTML:
-     * data-link 是原始 token（未反转）
-     * gateway = https://lk1.supremejav.com/supjav.php?c=<反转后的 token>
-     * Referer = https://lk1.supremejav.com/supjav.php?l=<原始 token>
-     */
+    function classifyServer(flag, dataLink) {
+        const n = String(flag || "").toUpperCase();
+        if (/ST|STREAMTAPE/.test(n)) return "ST";
+        if (/VOE/.test(n)) return "VOE";
+        if (/EVS/.test(n)) return "EVS";
+        if (/VAS/.test(n)) return "VAS";
+        if (/LUC/.test(n)) return "LUC";
+        if (/FST|TV/.test(n)) return "FST";
+        return "OTHER";
+    }
+
     function buildSupremeGateway(dataLink) {
         const token = String(dataLink || "").trim();
         if (!token) return null;
@@ -128,11 +150,7 @@ console.log(JSON.stringify(GM_info));
             try {
                 const u = new URL(token);
                 if (/supremejav\.com$/i.test(u.hostname) && u.pathname.indexOf("supjav.php") !== -1) {
-                    return {
-                        gateway: token,
-                        referer: token,
-                        token: u.searchParams.get("c") || ""
-                    };
+                    return { gateway: token, referer: token, token: u.searchParams.get("c") || "" };
                 }
             } catch (e) {}
         }
@@ -142,7 +160,47 @@ console.log(JSON.stringify(GM_info));
         return { gateway, referer, token };
     }
 
-    function loadGatewayInPage(gateway, referer) {
+    function isPlayerFrameSrc(src) {
+        if (!src) return false;
+        const s = src.toLowerCase();
+        return /streamtape|tapecontent|voe\.sx|voeunblock|voeunbl0ck|voe-network|turbovid|emturbovid|turboviplay|supremejav|97bf1|cloudwindow|cdn-centaurus|linkofnyz|cloudatacdn/.test(s);
+    }
+
+    function isAdFrameSrc(src) {
+        if (!src) return false;
+        const s = src.toLowerCase();
+        return /doubleclick|exoclick|prebid|lovenube|tsyndicate|magsrv|popads|adsterra|trafficjunky|juicyads|ad[-_]?cdn|banner/.test(s);
+    }
+
+    function collectPlayerIframes() {
+        const out = [];
+        document.querySelectorAll("iframe").forEach(function (f) {
+            const src = f.src || f.getAttribute("src") || "";
+            if (isPlayerFrameSrc(src) && !isAdFrameSrc(src)) out.push(src);
+        });
+        return out;
+    }
+
+    function tryClickStreamtapePlay() {
+        try {
+            const overlay = document.querySelector(".play-overlay, .playbutton, #play, .plyr__control--overlaid");
+            if (overlay) overlay.click();
+            const v = document.querySelector("#mainvideo, video");
+            if (v) {
+                v.muted = true;
+                try { v.play(); } catch (e) {}
+            }
+            // Streamtape 页面常见 #botlink 文本里藏真实 get_video
+            const bot = document.getElementById("botlink");
+            if (bot && bot.textContent) {
+                const t = bot.textContent.trim();
+                if (/get_video/i.test(t)) return t.startsWith("//") ? "https:" + t : t;
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    function loadGatewayInPage(gateway) {
         try {
             let frame = document.getElementById("gmspider-supjav-player");
             if (!frame) {
@@ -153,17 +211,47 @@ console.log(JSON.stringify(GM_info));
                 frame.style.cssText = "position:fixed;left:0;top:0;width:100%;height:100%;z-index:2147483646;border:0;background:#000;";
                 document.body.appendChild(frame);
             }
-            try {
-                frame.contentWindow.location.replace(gateway);
-            } catch (e) {
-                frame.src = gateway;
-            }
+            try { frame.contentWindow.location.replace(gateway); }
+            catch (e) { frame.src = gateway; }
+            return frame;
         } catch (e) {
-            console.warn("iframe 加载网关失败，尝试顶层跳转", e);
-            try {
-                location.href = gateway;
-            } catch (e2) {}
+            try { location.href = gateway; } catch (e2) {}
+            return null;
         }
+    }
+
+    function waitForPlayerSignals(timeoutMs, serverType) {
+        return new Promise(function (resolve) {
+            const start = Date.now();
+            let lastIframe = "";
+            const tick = function () {
+                clearAds();
+                if (serverType === "ST") {
+                    const st = tryClickStreamtapePlay();
+                    if (st) { resolve({ kind: "st_get_video", url: st }); return; }
+                }
+                const iframes = collectPlayerIframes();
+                if (iframes.length) {
+                    lastIframe = iframes[iframes.length - 1];
+                }
+                // video 标签已有真实 src
+                const videos = document.querySelectorAll("video");
+                for (let i = 0; i < videos.length; i++) {
+                    const vs = videos[i].currentSrc || videos[i].src || "";
+                    if (vs && /^https?:/i.test(vs) && !isAdFrameSrc(vs) &&
+                        (/\.m3u8|\.mp4|get_video|tapecontent|turbovid|voe|97bf1|cloudwindow/i.test(vs))) {
+                        resolve({ kind: "video_src", url: vs });
+                        return;
+                    }
+                }
+                if (Date.now() - start >= timeoutMs) {
+                    resolve(lastIframe ? { kind: "iframe", url: lastIframe } : null);
+                    return;
+                }
+                setTimeout(tick, 400);
+            };
+            tick();
+        });
     }
 
     function parseItems($boxes) {
@@ -329,62 +417,89 @@ console.log(JSON.stringify(GM_info));
         },
 
         playerContent: function (flag, id, vipFlags) {
-            return new Promise((resolve) => {
+            return new Promise(async function (resolve) {
                 const hashRaw = (window.location.hash || "").replace(/^#/, "");
                 const idx = parseInt(hashRaw, 10);
                 const serverIdx = isNaN(idx) ? 0 : idx;
 
-                setTimeout(clearAds, 200);
-                setTimeout(clearAds, 1000);
-                setTimeout(clearAds, 2500);
+                clearAds();
+                setTimeout(clearAds, 500);
+                setTimeout(clearAds, 1500);
+                setTimeout(clearAds, 3000);
 
                 const target = findTargetButton(flag, serverIdx);
                 let dataLink = "";
-                if (target) {
-                    dataLink = target.getAttribute("data-link") || target.dataset.link || "";
-                }
+                if (target) dataLink = target.getAttribute("data-link") || target.dataset.link || "";
                 if (!dataLink) {
                     const any = document.querySelector("a.btn-server[data-link], .btn-server[data-link]");
                     if (any) dataLink = any.getAttribute("data-link") || "";
                 }
 
+                const serverType = classifyServer(flag || (target && target.textContent) || "", dataLink);
                 const built = buildSupremeGateway(dataLink);
-                console.log("[Supjav player] flag=", flag, "idx=", serverIdx, "token=", dataLink ? dataLink.slice(0, 16) + "..." : "(empty)");
 
-                if (built && built.gateway) {
-                    console.log("[Supjav player] gateway=", built.gateway.slice(0, 80) + "...");
-                    loadGatewayInPage(built.gateway, built.referer);
+                console.log("[Supjav player] type=", serverType, "flag=", flag, "idx=", serverIdx,
+                    "token=", dataLink ? dataLink.slice(0, 16) + "..." : "(empty)");
+
+                // EVS 在参考实现里需要 Python 中继解 PNG-TS，纯 match 很难稳定播放
+                if (serverType === "EVS") {
+                    console.warn("[Supjav player] EVS 需要宿主特殊中继，GMSpider 仅能尽量 match");
                 }
 
+                // 1) 加载 supremejav 网关（所有线路共用入口）
+                if (built && built.gateway) {
+                    loadGatewayInPage(built.gateway);
+                }
+
+                // 2) 点击线路按钮，触发站点自己的播放器逻辑
                 if (target) {
                     try {
-                        if (target.tagName.toLowerCase() === "a") {
-                            target.setAttribute("target", "_self");
-                        }
+                        if (target.tagName.toLowerCase() === "a") target.setAttribute("target", "_self");
                         target.click();
                         try { $(target).trigger("click"); } catch (e) {}
                     } catch (e) {
-                        console.error("点击线路按钮失败:", e);
+                        console.error("点击线路失败:", e);
                     }
-                } else {
-                    console.warn("未找到线路按钮");
                 }
 
-                setTimeout(() => {
-                    const result = { type: "match" };
-                    if (built && built.gateway) {
-                        result.url = built.gateway;
-                        result.header = {
-                            "User-Agent": navigator.userAgent,
-                            "Referer": built.referer,
-                            "Accept": "*/*"
-                        };
-                        result.parse = 0;
-                        result.jx = 0;
+                // 3) 按线路类型等待不同时长，并轮询播放器信号
+                const waitMap = { VAS: 2500, ST: 4500, VOE: 4000, EVS: 5000, LUC: 3500, FST: 3500, OTHER: 3500 };
+                const waitMs = waitMap[serverType] || 3500;
+                const signal = await waitForPlayerSignals(waitMs, serverType);
+                console.log("[Supjav player] signal=", signal);
+
+                const result = { type: "match" };
+
+                // 若已拿到更接近直链的地址，优先带回（兼容支持 url 字段的宿主）
+                if (signal && signal.url) {
+                    result.url = signal.url;
+                    result.parse = 0;
+                    result.jx = 0;
+                    result.header = {
+                        "User-Agent": navigator.userAgent,
+                        "Referer": location.href,
+                        "Accept": "*/*"
+                    };
+                    // ST get_video 需要 streamtape referer
+                    if (serverType === "ST" || /streamtape|get_video/i.test(signal.url)) {
+                        result.header.Referer = "https://streamtape.com/";
                     }
-                    console.log("[Supjav player] resolve", result);
-                    resolve(result);
-                }, 1200);
+                    if (serverType === "VOE" || /voe/i.test(signal.url)) {
+                        result.header.Referer = "https://voe.sx/";
+                    }
+                } else if (built && built.gateway) {
+                    result.url = built.gateway;
+                    result.parse = 0;
+                    result.jx = 0;
+                    result.header = {
+                        "User-Agent": navigator.userAgent,
+                        "Referer": built.referer,
+                        "Accept": "*/*"
+                    };
+                }
+
+                console.log("[Supjav player] resolve", JSON.stringify(result).slice(0, 300));
+                resolve(result);
             });
         },
 
@@ -454,23 +569,33 @@ console.log(JSON.stringify(GM_info));
         }, 1000);
     }
 
-    function isSupremeGatewayPage() {
+    function isPlayerHostPage() {
         try {
-            return /supremejav\.com$/i.test(location.hostname) && /supjav\.php/i.test(location.pathname);
-        } catch (e) {
-            return false;
-        }
+            const h = location.hostname;
+            return /supremejav\.com$|streamtape\.com$|tapecontent\.net$|voe\.sx$|voeunblock|voeunbl0ck|turbovid|emturbovid|turboviplay/i.test(h);
+        } catch (e) { return false; }
     }
 
     $(document).ready(function () {
         setTimeout(function () {
-            if (isSupremeGatewayPage()) {
+            // 已在播放器域名上：清广告并尽量触发播放后 match
+            if (isPlayerHostPage()) {
                 clearAds();
+                tryClickStreamtapePlay();
                 spiderExecuted = true;
-                console.log("当前为 supremejav 网关页，直接 match");
-                if (typeof GmSpiderInject !== 'undefined') {
-                    GmSpiderInject.SetSpiderResult(JSON.stringify({ type: "match" }));
-                }
+                console.log("当前为播放器页:", location.hostname, "→ match");
+                setTimeout(function () {
+                    if (typeof GmSpiderInject !== 'undefined') {
+                        const extra = {};
+                        const st = tryClickStreamtapePlay();
+                        if (st) {
+                            extra.url = st;
+                            extra.parse = 0;
+                            extra.header = { Referer: "https://streamtape.com/", "User-Agent": navigator.userAgent };
+                        }
+                        GmSpiderInject.SetSpiderResult(JSON.stringify(Object.assign({ type: "match" }, extra)));
+                    }
+                }, 1500);
                 return;
             }
             if (detectCloudflare()) {
@@ -479,7 +604,7 @@ console.log(JSON.stringify(GM_info));
             } else {
                 executeSpider();
             }
-        }, 3000);
+        }, 2500);
     });
 
 })();
