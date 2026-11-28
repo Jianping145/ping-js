@@ -1,10 +1,13 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.8
-// @description  Supjav GMSpider (主动解析线路版: data-link 反转请求真实地址)
+// @version      2026.11.28.9
+// @description  Supjav GMSpider (对齐参考HTML: data-link反转→supremejav网关→match嗅探)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
+// @match        https://*.supjav.com/*
+// @match        https://lk1.supremejav.com/*
+// @match        https://*.supremejav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
 // @grant        GM_cookie
 // @grant        GM_xmlhttpRequest
@@ -89,7 +92,6 @@ console.log(JSON.stringify(GM_info));
         let $btns = $(".video-wrap .cd-server:first a.btn-server, .video-wrap .cd-server:first .btn-server");
         if ($btns.length === 0) $btns = $(".video-wrap a.btn-server, .video-wrap .btn-server");
         if ($btns.length === 0) $btns = $("a.btn-server, .btn-server, .server-btn");
-        // 排除下载按钮
         $btns = $btns.filter(function () {
             const t = ($(this).text() || "").trim().toUpperCase();
             return t && !t.includes("RG") && !t.includes("K2S") && !t.includes("DOWNLOAD");
@@ -113,72 +115,55 @@ console.log(JSON.stringify(GM_info));
         return list[idx];
     }
 
-    // 反转 data-link 并请求真实播放地址
-    function resolvePlayUrl(dataLink) {
-        return new Promise((resolve) => {
-            if (!dataLink) {
-                resolve(null);
-                return;
-            }
-            const reversed = dataLink.split("").reverse().join("");
-            const api = "https://lk1.supremejav.com/supjav.php?c=" + reversed;
+    /**
+     * 对齐参考 HTML:
+     * data-link 是原始 token（未反转）
+     * gateway = https://lk1.supremejav.com/supjav.php?c=<反转后的 token>
+     * Referer = https://lk1.supremejav.com/supjav.php?l=<原始 token>
+     */
+    function buildSupremeGateway(dataLink) {
+        const token = String(dataLink || "").trim();
+        if (!token) return null;
+        if (/^https?:\/\//i.test(token)) {
+            try {
+                const u = new URL(token);
+                if (/supremejav\.com$/i.test(u.hostname) && u.pathname.indexOf("supjav.php") !== -1) {
+                    return {
+                        gateway: token,
+                        referer: token,
+                        token: u.searchParams.get("c") || ""
+                    };
+                }
+            } catch (e) {}
+        }
+        const reversed = token.split("").reverse().join("");
+        const gateway = "https://lk1.supremejav.com/supjav.php?c=" + encodeURIComponent(reversed);
+        const referer = "https://lk1.supremejav.com/supjav.php?l=" + encodeURIComponent(token);
+        return { gateway, referer, token };
+    }
 
-            if (typeof GM_xmlhttpRequest === "function") {
-                GM_xmlhttpRequest({
-                    method: "GET",
-                    url: api,
-                    headers: {
-                        "Referer": location.origin + "/",
-                        "User-Agent": navigator.userAgent
-                    },
-                    onload: function (res) {
-                        try {
-                            let loc = res.finalUrl || "";
-                            if (res.responseHeaders) {
-                                const m = res.responseHeaders.match(/location:\s*(.+)/i);
-                                if (m) loc = m[1].trim();
-                            }
-                            const body = res.responseText || "";
-                            // 优先匹配 m3u8
-                            let m = body.match(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/i);
-                            if (m) {
-                                resolve(m[1]);
-                                return;
-                            }
-                            // 匹配常见播放器域名
-                            m = body.match(/(https?:\/\/(?:emturbovid|turbovidhls|turboviplay|streamtape|voe|fc2stream|supremejav)[^\s"'<>]+)/i);
-                            if (m) {
-                                resolve(m[1]);
-                                return;
-                            }
-                            // 如果有 Location 且不是 php 本身
-                            if (loc && !loc.includes("supjav.php")) {
-                                resolve(loc);
-                                return;
-                            }
-                            resolve(null);
-                        } catch (e) {
-                            resolve(null);
-                        }
-                    },
-                    onerror: function () {
-                        resolve(null);
-                    }
-                });
-            } else {
-                // 无 GM_xmlhttpRequest 时退回 fetch
-                fetch(api, {
-                    method: "GET",
-                    headers: { "Referer": location.origin + "/" },
-                    redirect: "follow"
-                }).then(r => r.text()).then(body => {
-                    let m = body.match(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/i);
-                    if (m) return m[1];
-                    m = body.match(/(https?:\/\/(?:emturbovid|turbovidhls|turboviplay|streamtape|voe|fc2stream|supremejav)[^\s"'<>]+)/i);
-                    return m ? m[1] : null;
-                }).then(resolve).catch(() => resolve(null));
+    function loadGatewayInPage(gateway, referer) {
+        try {
+            let frame = document.getElementById("gmspider-supjav-player");
+            if (!frame) {
+                frame = document.createElement("iframe");
+                frame.id = "gmspider-supjav-player";
+                frame.setAttribute("allowfullscreen", "true");
+                frame.setAttribute("allow", "autoplay; fullscreen");
+                frame.style.cssText = "position:fixed;left:0;top:0;width:100%;height:100%;z-index:2147483646;border:0;background:#000;";
+                document.body.appendChild(frame);
             }
-        });
+            try {
+                frame.contentWindow.location.replace(gateway);
+            } catch (e) {
+                frame.src = gateway;
+            }
+        } catch (e) {
+            console.warn("iframe 加载网关失败，尝试顶层跳转", e);
+            try {
+                location.href = gateway;
+            } catch (e2) {}
+        }
     }
 
     function parseItems($boxes) {
@@ -283,7 +268,7 @@ console.log(JSON.stringify(GM_info));
                 if (!href) return;
                 const id = new URL(href, location.origin).pathname.replace("/zh/", "");
                 const name = $a.text().trim();
-                vodActor.unshift(`[a=cr:{"id":"${id}","name":"${name}"}/]${name}[/a]`);
+                vodActor.unshift('[a=cr:{"id":"' + id + '","name":"' + name + '"}/]' + name + '[/a]');
             });
             $(".post-meta .tags a, .meta .tags a, .tag a").each(function () {
                 const $a = $(this);
@@ -291,28 +276,44 @@ console.log(JSON.stringify(GM_info));
                 if (!href) return;
                 const id = new URL(href, location.origin).pathname.replace("/zh/", "");
                 const name = $a.text().trim();
-                tags.push(`[a=cr:{"id":"${id}","name":"${name}"}/]#${name}[/a]`);
+                tags.push('[a=cr:{"id":"' + id + '","name":"' + name + '"}/]#' + name + '[/a]');
             });
 
             let vodContent = $(".post-meta .img, .video-info img, .poster").attr("alt") || "";
             let vodName = vodContent.replace("[无码破解]", "").trim();
             let match = vodName.match(/^[\w|-]+/);
             if (match) {
-                vodName = match[0].includes("-") ? match[0] : vodContent.match(/^[\w]+\s[\w]+/)?.[0]?.replace(" ", "-") || vodName;
+                vodName = match[0].includes("-") ? match[0] : (vodContent.match(/^[\w]+\s[\w]+/)?.[0]?.replace(" ", "-") || vodName);
             }
 
             const vodPlayData = [];
             getServerButtons().each(function (i) {
-                const from = ($(this).text() || "").trim() || `线路${i + 1}`;
+                const from = ($(this).text() || "").trim() || ("线路" + (i + 1));
+                const dataLink = this.getAttribute("data-link") || this.dataset.link || "";
                 vodPlayData.push({
                     from: from,
                     media: [{
                         name: vodName,
                         type: "webview",
-                        ext: {replace: {pathname: slug, link: i}}
+                        ext: {
+                            replace: { pathname: slug, link: i },
+                            dataLink: dataLink,
+                            flag: from
+                        }
                     }]
                 });
             });
+
+            if (vodPlayData.length === 0) {
+                vodPlayData.push({
+                    from: "页面嗅探",
+                    media: [{
+                        name: vodName,
+                        type: "webview",
+                        ext: { replace: { pathname: slug, link: 0 } }
+                    }]
+                });
+            }
 
             return {
                 list: [{
@@ -327,56 +328,63 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【核心修复】主动解析真实播放地址，失败再回退到点击 + match
         playerContent: function (flag, id, vipFlags) {
-            return new Promise(async (resolve) => {
+            return new Promise((resolve) => {
                 const hashRaw = (window.location.hash || "").replace(/^#/, "");
                 const idx = parseInt(hashRaw, 10);
                 const serverIdx = isNaN(idx) ? 0 : idx;
 
-                setTimeout(clearAds, 300);
-                setTimeout(clearAds, 1200);
+                setTimeout(clearAds, 200);
+                setTimeout(clearAds, 1000);
+                setTimeout(clearAds, 2500);
 
                 const target = findTargetButton(flag, serverIdx);
-                if (!target) {
-                    console.warn("未找到服务器按钮，回退 match");
-                    resolve({ type: "match" });
-                    return;
+                let dataLink = "";
+                if (target) {
+                    dataLink = target.getAttribute("data-link") || target.dataset.link || "";
+                }
+                if (!dataLink) {
+                    const any = document.querySelector("a.btn-server[data-link], .btn-server[data-link]");
+                    if (any) dataLink = any.getAttribute("data-link") || "";
                 }
 
-                // 1. 优先用 data-link 主动解析
-                const dataLink = target.getAttribute("data-link") || target.dataset.link || "";
-                if (dataLink) {
-                    console.log("尝试解析 data-link:", dataLink.slice(0, 20) + "...");
-                    const realUrl = await resolvePlayUrl(dataLink);
-                    if (realUrl) {
-                        console.log("解析到真实地址:", realUrl);
-                        resolve({
-                            type: "url",
-                            url: realUrl,
-                            header: {
-                                "User-Agent": navigator.userAgent,
-                                "Referer": location.origin + "/"
-                            }
-                        });
-                        return;
+                const built = buildSupremeGateway(dataLink);
+                console.log("[Supjav player] flag=", flag, "idx=", serverIdx, "token=", dataLink ? dataLink.slice(0, 16) + "..." : "(empty)");
+
+                if (built && built.gateway) {
+                    console.log("[Supjav player] gateway=", built.gateway.slice(0, 80) + "...");
+                    loadGatewayInPage(built.gateway, built.referer);
+                }
+
+                if (target) {
+                    try {
+                        if (target.tagName.toLowerCase() === "a") {
+                            target.setAttribute("target", "_self");
+                        }
+                        target.click();
+                        try { $(target).trigger("click"); } catch (e) {}
+                    } catch (e) {
+                        console.error("点击线路按钮失败:", e);
                     }
-                }
-
-                // 2. 解析失败则点击按钮，再走 match
-                console.log("主动解析失败，回退到点击 + match");
-                if (target.tagName.toLowerCase() === "a") {
-                    target.setAttribute("target", "_self");
-                }
-                try {
-                    target.click();
-                } catch (e) {
-                    console.error("点击失败:", e);
+                } else {
+                    console.warn("未找到线路按钮");
                 }
 
                 setTimeout(() => {
-                    resolve({ type: "match" });
-                }, 800);
+                    const result = { type: "match" };
+                    if (built && built.gateway) {
+                        result.url = built.gateway;
+                        result.header = {
+                            "User-Agent": navigator.userAgent,
+                            "Referer": built.referer,
+                            "Accept": "*/*"
+                        };
+                        result.parse = 0;
+                        result.jx = 0;
+                    }
+                    console.log("[Supjav player] resolve", result);
+                    resolve(result);
+                }, 1200);
             });
         },
 
@@ -446,8 +454,25 @@ console.log(JSON.stringify(GM_info));
         }, 1000);
     }
 
+    function isSupremeGatewayPage() {
+        try {
+            return /supremejav\.com$/i.test(location.hostname) && /supjav\.php/i.test(location.pathname);
+        } catch (e) {
+            return false;
+        }
+    }
+
     $(document).ready(function () {
         setTimeout(function () {
+            if (isSupremeGatewayPage()) {
+                clearAds();
+                spiderExecuted = true;
+                console.log("当前为 supremejav 网关页，直接 match");
+                if (typeof GmSpiderInject !== 'undefined') {
+                    GmSpiderInject.SetSpiderResult(JSON.stringify({ type: "match" }));
+                }
+                return;
+            }
             if (detectCloudflare()) {
                 console.log("启动时检测到 Cloudflare，开启轮询等待...");
                 startCloudflareWatch();
