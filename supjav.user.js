@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Supjav
 // @namespace    gmspider
-// @version      2026.11.28.3
-// @description  Supjav GMSpider (嗅探流版: 不点击广告按钮，直接匹配 m3u8)
+// @version      2026.11.28.4
+// @description  Supjav GMSpider (DOM提取版: 点击线路后从播放器元素直接提取真实m3u8/mp4直链)
 // @author       Luomo (refactored by Minis, fixed by Kimi & AI)
 // @match        https://supjav.com/*
 // @require      https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.slim.min.js
@@ -107,6 +107,22 @@ console.log(JSON.stringify(GM_info));
         if ($btns.length === 0) $btns = $(".video-wrap a.btn-server, .video-wrap .btn-server");
         if ($btns.length === 0) $btns = $("a.btn-server, .btn-server, .server-btn");
         return $btns;
+    }
+
+    function findTargetButton(flag, serverIdx) {
+        const list = getServerButtons().toArray();
+        if (list.length === 0) return null;
+        const name = (flag || "").toString().trim().toUpperCase();
+        if (name) {
+            for (let i = 0; i < list.length; i++) {
+                const t = (list[i].textContent || list[i].innerText || "").trim().toUpperCase();
+                if (t === name || t.indexOf(name) !== -1) {
+                    return list[i];
+                }
+            }
+        }
+        const idx = Math.min(Math.max(0, serverIdx | 0), list.length - 1);
+        return list[idx];
     }
 
     function parseItems($boxes) {
@@ -255,10 +271,14 @@ console.log(JSON.stringify(GM_info));
             };
         },
 
-        // 【关键修复】不点击任何按钮，直接让 GMSpider 嗅探 m3u8 视频流
+        // 【核心修复】点击线路后，直接从播放器 DOM 元素提取真实视频直链
         playerContent: function (flag, id, vipFlags) {
-            console.log("playerContent: 跳过点击，直接嗅探视频流");
-            // 拦截当前页面的弹窗广告
+            const hashRaw = (window.location.hash || "").replace(/^#/, "");
+            const idx = parseInt(hashRaw, 10);
+            const serverIdx = isNaN(idx) ? 0 : idx;
+            console.log("playerContent flag=", flag, "idx=", serverIdx);
+
+            // 拦截弹窗广告
             try {
                 if (unsafeWindow) {
                     unsafeWindow.open = function(url) {
@@ -268,12 +288,71 @@ console.log(JSON.stringify(GM_info));
                 }
             } catch(e) {}
 
-            // 清理可能遮挡页面的广告层
-            setTimeout(clearAds, 500);
-            setTimeout(clearAds, 1500);
+            return new Promise((resolve) => {
+                let attempts = 0;
+                const maxAttempts = 20; // 最多轮询20次，每次500ms，共10秒
 
-            // 返回 match 类型，GMSpider 会根据 ext.playUrlMatch 自动嗅探 m3u8 链接
-            return {type: "match"};
+                const pollForVideoSrc = () => {
+                    attempts++;
+                    clearAds();
+
+                    // 策略1：查找 video 标签的 src 属性
+                    const $video = $("video").first();
+                    if ($video.length > 0) {
+                        const src = $video.attr('src') || $video.find('source').first().attr('src');
+                        if (src && (src.includes('.m3u8') || src.includes('.mp4'))) {
+                            console.log("从 video 标签提取到直链:", src);
+                            resolve({ parse: 0, url: src, header: {} });
+                            return;
+                        }
+                    }
+
+                    // 策略2：查找包含 m3u8/mp4 的 iframe (有些播放器在 iframe 里)
+                    let iframeSrc = null;
+                    $("iframe").each(function() {
+                        const src = $(this).attr('src') || '';
+                        if (src.includes('.m3u8') || src.includes('.mp4')) {
+                            iframeSrc = src;
+                            return false; // break
+                        }
+                    });
+                    if (iframeSrc) {
+                        console.log("从 iframe 提取到直链:", iframeSrc);
+                        resolve({ parse: 0, url: iframeSrc, header: {} });
+                        return;
+                    }
+
+                    // 策略3：在页面的 script 标签或全局变量中搜索直链（应对动态加载）
+                    const pageHtml = document.documentElement.innerHTML;
+                    const m3u8Match = pageHtml.match(/https?:\/\/[^\s"'<>]+?\.m3u8[^\s"'<>]*/);
+                    if (m3u8Match && m3u8Match[0]) {
+                        console.log("从页面源码中提取到 m3u8 直链:", m3u8Match[0]);
+                        resolve({ parse: 0, url: m3u8Match[0], header: {} });
+                        return;
+                    }
+
+                    // 如果没找到，且还没超过最大尝试次数，继续轮询
+                    if (attempts < maxAttempts) {
+                        setTimeout(pollForVideoSrc, 500);
+                    } else {
+                        // 超时仍未找到，回退到 match 嗅探模式
+                        console.log("DOM提取超时，回退到 match 嗅探模式");
+                        resolve({ type: "match" });
+                    }
+                };
+
+                // 先点击目标线路按钮，触发视频加载
+                const target = findTargetButton(flag, serverIdx);
+                if (target) {
+                    console.log("点击线路按钮:", $(target).text());
+                    $(target).trigger('click');
+                } else {
+                    console.log("未找到线路按钮，直接开始轮询DOM...");
+                }
+
+                // 开始轮询
+                setTimeout(pollForVideoSrc, 800);
+            });
         },
 
         searchContent: function () {
@@ -306,7 +385,17 @@ console.log(JSON.stringify(GM_info));
                 if (GMSpiderArgs.fName !== "playerContent" && typeof GmSpiderInject.HideWebview === 'function') {
                     GmSpiderInject.HideWebview();
                 }
-                GmSpiderInject.SetSpiderResult(JSON.stringify(result));
+                // 处理 Promise 类型的返回结果（playerContent）
+                if (result && typeof result.then === 'function') {
+                    result.then(res => {
+                        GmSpiderInject.SetSpiderResult(JSON.stringify(res));
+                    }).catch(err => {
+                        console.error("playerContent Promise 执行出错:", err);
+                        GmSpiderInject.SetSpiderResult(JSON.stringify({ type: "match" }));
+                    });
+                } else {
+                    GmSpiderInject.SetSpiderResult(JSON.stringify(result));
+                }
             }
         } catch (e) {
             console.error("Spider 执行出错:", e);
